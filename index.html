@@ -93,6 +93,7 @@ input.price{font-size:30px;font-weight:700;text-align:center}
 .chips button{background:#e8f2ec;color:var(--g2);border-radius:999px;padding:8px 12px;font-size:15px;font-weight:600}
 small.note{display:block;color:var(--mut);margin-top:8px;font-size:13px}
 .snapThumb{display:block;max-width:100%;max-height:160px;border-radius:10px;margin-top:8px}
+.t.warn{border-color:#e8a100;box-shadow:0 0 0 3px #ffe9a8}.bcNote{font-size:13px;margin-top:6px}
 .flash{animation:fl 1.2s}@keyframes fl{0%{background:#c9f0d6}100%{background:#fff}}
 .big.sec#snapBtn{flex:.5}
 .spin{display:inline-block;width:18px;height:18px;border:3px solid #cfe3d6;border-top-color:var(--g);border-radius:50%;animation:sp 0.8s linear infinite;vertical-align:middle}
@@ -153,6 +154,7 @@ small.note{display:block;color:var(--mut);margin-top:8px;font-size:13px}
 
 <script>
 "use strict";
+const APP_VERSION = '2026-12-10 tag+barcode';
 /* ================= Core logic (pure, testable) ================= */
 const Core = (() => {
   const KEY = 'trolleyScanner.v1';
@@ -285,43 +287,109 @@ const Core = (() => {
   }
 
   // ---- price tag OCR parsing ----
-  // data: { lines:[{ text, words:[{ text, bbox:{x0,y0,x1,y1}, symbols:[{text,bbox}] }] }] }
-  const UNIT_RE = /(per\s*(100|10|1)?\s*(g|kg|ml|l|m|ea|each|sheets?|pk|pack|metre|litre)\b)|(\/\s*(100|10|1)?\s*(g|kg|ml|l|m|ea)\b)|(\b(100|10)\s?(g|ml)\b)|\bunit\s*price\b|\bper\b/i;
-  const PENALTY_RE = /\b(was|save|saving|rrp|off|previously|from)\b/i;
+  // data: { lines:[{ text, words:[{ text, conf?, bbox:{x0,y0,x1,y1}, symbols:[{text,bbox}] }] }] }
+  // Rules: the current selling price is the biggest, most prominent price on the tag. Prices that
+  // sit next to "was / save / rrp / off", unit prices ("$2.25 per 1L", "/100g") and the total of a
+  // multi-buy ("2 for $5") are pushed far down; a multi-buy is reported separately.
+  const UNIT_RE = /(per\s*(100|10|1)?\s*(g|kg|ml|l|ea|each|sheets?|pk|pack|metre|litre)\b)|(\/\s*(100|10|1)?\s*(g|kg|ml|l|m|ea)\b)|(\b(100|10)\s?(g|ml)\b)|\bunit\s*price\b|\bper\b/i;
+  const PENALTY_RE = /\b(was|save|saving|savings|saved|rrp|off|previously|from)\b/i;
   const NOISE_RE = /(\$|\d[.,]\d{2}|\b\d{3,}\b|\bper\b|\bunit\b|\bprice\b|\bsave\b|\bwas\b|\bspecial\b|\bdown\b|\beach\b|\bea\b|\boffer\b|\bdropped\b|\blow\b|\bmember|\bbarcode|\bcode\b|\bsku\b|\bvalid\b|\buntil\b|\bends?\b|\bwww\b|\bcom\b|\bkg\b|\bitem\b|\bhalf\b|\bonly\b|\bnew\b)/i;
+  const UNIT_AFTER_RE = /^\s*(?:\/|per\b|p\/|pr\b)\s*(?:100|10|1)?\s*(?:g|gm|kg|ml|l|ea|each|sheets?|pk|pack|m|metre|litre|unit)\b|^\s*(?:100|10)\s?(?:g|ml)\b/i;
+  const UNIT_BEFORE_RE = /(?:\bunit\s*price|\bper\s*(?:100|10|1)?\s*(?:g|kg|ml|l)|\/\s*(?:100|10|1)?\s*(?:g|kg|ml|l))\s*:?\s*$/i;
+  const WAS_BEFORE_RE = /(?:\bwas|\bsave|\bsaving|\bsavings|\bsaved|\brrp|\bpreviously|\bprev)\s*:?\s*$/i;
+  const OFF_AFTER_RE = /^\s*(?:off|discount)\b/i;
+  const EA_AFTER_RE = /^\s*(?:ea|each)\b/i;
   function h(b){ return b ? Math.max(1, b.y1 - b.y0) : 1; }
+  function unionBox(a, b){ return !a ? b : !b ? a : { x0: Math.min(a.x0,b.x0), y0: Math.min(a.y0,b.y0), x1: Math.max(a.x1,b.x1), y1: Math.max(a.y1,b.y1) }; }
   function parsePriceTag(data){
     const lines = (data && data.lines) || [];
     const cands = [];
-    const push = (cents, height, lineText, mult, how) => {
-      if (cents == null || cents <= 0 || cents > 500000) return;
-      let m = mult;
-      if (UNIT_RE.test(lineText)) m *= 0.3;
-      if (PENALTY_RE.test(lineText)) m *= 0.4;
-      if (/\$/.test(lineText)) m *= 1.2;
-      if (/\b(ea|each)\b/i.test(lineText) && !UNIT_RE.test(lineText)) m *= 1.1;
-      cands.push({ cents, score: height * m, how, line: lineText.trim() });
-    };
     const all = [];
-    lines.forEach(line => (line.words||[]).forEach(w => all.push(w)));
+    lines.forEach(line => (line.words||[]).forEach(w => { w._line = line; all.push(w); }));
+    const median = a => { if (!a.length) return 0; const s = a.slice().sort((x,y) => x-y); return s[Math.floor(s.length/2)]; };
+    const medH = median(all.filter(w => w.bbox).map(w => h(w.bbox)));
     const digitsOf = w => String(w.text||'').replace(/[^\d]/g,'');
+    // words just left / right of a word, in reading order: same line first, then anything on the same row
+    const overlapY = (a, b) => { const o = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0); return o / Math.min(h(a), h(b)); };
+    // text just left (side -1) / right (+1) of a word: [same OCR line, anything else sitting on the same row]
+    const aroundParts = (w, side) => {
+      const seq = [], sp = [];
+      const words = (w._line && w._line.words) || [];
+      const i = words.indexOf(w);
+      if (i >= 0) (side < 0 ? words.slice(Math.max(0, i-3), i) : words.slice(i+1, i+4)).forEach(o => seq.push(o));
+      if (w.bbox) all.forEach(o => {
+        if (o === w || !o.bbox || seq.includes(o)) return;
+        const gap = side < 0 ? w.bbox.x0 - o.bbox.x1 : o.bbox.x0 - w.bbox.x1;
+        if (gap < -h(o.bbox)*0.3 || gap > 3 * Math.max(h(w.bbox), h(o.bbox))) return;
+        if (overlapY(w.bbox, o.bbox) < 0.4) return;
+        sp.push(o);
+      });
+      sp.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+      const txt = l => l.map(o => String(o.text||'')).join(' ');
+      return [txt(seq), txt(sp)];
+    };
+    const around = (w, side) => aroundParts(w, side).join(' ');
+    const anyOf = (re, parts) => parts.some(s => re.test(s));
+    // multi-buy: "2 for $5", "2 for 5.00", "2/$5"
+    const multi = new Map();   // word -> { qty, total }
+    lines.forEach(line => {
+      const ws = line.words || [];
+      for (let i = 0; i < ws.length; i++) {
+        const t = String(ws[i].text||'');
+        let m = t.match(/^(\d{1,2})\/\$(\d{1,3}(?:[.,]\d{2})?)$/);
+        if (m) { multi.set(ws[i], { qty: Number(m[1]), total: m[2] }); continue; }
+        if (/^\d{1,2}$/.test(t) && ws[i+1] && /^for$/i.test(ws[i+1].text) && ws[i+2]) {
+          const pm = String(ws[i+2].text).match(/^\$?(\d{1,3}(?:[.,]\d{2})?)/);
+          if (pm && (/\$/.test(ws[i+2].text) || /[.,]\d{2}/.test(pm[1]))) multi.set(ws[i+2], { qty: Number(t), total: pm[1] });
+        }
+      }
+    });
+    let multibuy = null;
+    const push = (cents, height, mult, how, w, conf, bbox) => {
+      if (cents == null || cents <= 0 || cents > 500000) return;
+      const lt = (w && w._line && (w._line.text || (w._line.words||[]).map(x => x.text).join(' '))) || '';
+      const Lp = aroundParts(w, -1), Rp = aroundParts(w, 1), L = Lp.join(' '), R = Rp.join(' ');
+      let m = mult;
+      const unit = anyOf(UNIT_AFTER_RE, Rp) || anyOf(UNIT_BEFORE_RE, Lp);
+      const was = anyOf(WAS_BEFORE_RE, Lp) || anyOf(OFF_AFTER_RE, Rp);
+      // a lone price on a line that says per/was/save is read as that kind of price, even when the words are split
+      const loneUnit = !unit && UNIT_RE.test(lt) && (lt.match(/[$]|\d[.,]\d{2}/g) || []).length <= 1 && !anyOf(EA_AFTER_RE, Rp);
+      const loneWas = !was && PENALTY_RE.test(lt) && (lt.match(/[$]|\d[.,]\d{2}/g) || []).length <= 1;
+      if (unit || loneUnit) m *= 0.25;
+      if (was || loneWas) m *= 0.3;
+      if (/\$/.test(w.text || '')) m *= 1.2;
+      else if (around(w, -1).includes('$')) m *= 1.1;
+      if (anyOf(EA_AFTER_RE, Rp)) m *= 1.15;
+      if (conf != null) m *= 0.65 + 0.35 * Math.max(0, Math.min(100, conf)) / 100;
+      cands.push({ cents, score: height * m, how, line: lt.trim(), bbox: bbox || w.bbox, unit: !!(unit || loneUnit), was: !!(was || loneWas) });
+    };
     const centsPartner = (w, hw) => all.find(o => o !== w && /^\d{2}$/.test(digitsOf(o)) && String(o.text).replace(/[^\d]/g,'').length === 2 && o.bbox && w.bbox &&
       h(o.bbox) < hw * 0.85 && o.bbox.x0 >= w.bbox.x0 + (w.bbox.x1 - w.bbox.x0) * 0.35 && o.bbox.x0 <= w.bbox.x1 + hw * 0.7 &&
       o.bbox.y0 >= w.bbox.y0 - hw * 0.25 && o.bbox.y0 <= w.bbox.y0 + hw * 0.5);
     const isCentsOfOther = (w, hw) => all.some(o => o !== w && /^\$?\d{1,4}$/.test(String(o.text)) && o.bbox && w.bbox && hw < h(o.bbox) * 0.85 &&
       w.bbox.x0 >= o.bbox.x1 - h(o.bbox) * 0.15 && w.bbox.x0 <= o.bbox.x1 + h(o.bbox) * 0.7 && w.bbox.y0 >= o.bbox.y0 - h(o.bbox) * 0.25 && w.bbox.y0 <= o.bbox.y0 + h(o.bbox) * 0.5);
     lines.forEach(line => {
-      const lt = line.text || (line.words||[]).map(w => w.text).join(' ');
-      const words = line.words || [];
-      words.forEach((w, i) => {
-        const raw = String(w.text||'').replace(/(\d)[Oo]/g, '$10').replace(/[Oo](\d)/g, '0$1').replace(/[Ss](?=\d{2}\b)/g,'$');
-        const hw = h(w.bbox);
+      (line.words || []).forEach(w => {
+        // common misreads: S4.50 / §4.50 for $4.50, letter O for zero
+        const raw = String(w.text||'').replace(/^[S§](?=\d)/, '$').replace(/(\d)[Oo]/g, '$10').replace(/[Oo](\d)/g, '0$1').replace(/[Ss](?=\d{2}\b)/g,'$');
+        const hw = h(w.bbox), cf = w.conf != null ? w.conf : (w.confidence != null ? w.confidence : null);
+        const mb = multi.get(w);
+        if (mb) {
+          const tot = Core_parseMoney(mb.total);
+          if (tot != null && mb.qty > 1) {
+            multibuy = multibuy || { qty: mb.qty, total: tot, each: Math.round(tot / mb.qty) };
+            push(Math.round(tot / mb.qty), hw, 0.25, 'multibuy', w, cf);
+          }
+          return;
+        }
         // 1) explicit decimal: $4.50 / 4,50 / 4.50ea
         let m = raw.match(/\$?(\d{1,4})[.,·](\d{2})(?!\d)/);
-        if (m) { push(Number(m[1])*100 + Number(m[2]), hw, lt, 1, 'decimal'); return; }
+        if (m) { push(Number(m[1])*100 + Number(m[2]), hw, 1, 'decimal', w, cf); return; }
         m = raw.replace(/[.,:;'"!|]+$/, '').match(/^\$?(\d{1,4})$|^\$?(\d{1,4})(ea|each|kg)$/i);
         if (!m) return;
         const digits = m[1] || m[2];
+        // "per 100" style numbers are never a price
+        if (!raw.startsWith('$') && /(?:\bper|\/)\s*$/i.test(around(w, -1))) return;
         // 2) superscript cents inside one word (symbols of differing height)
         const sy = (w.symbols||[]).filter(s => /\d/.test(s.text) && s.bbox);
         if (sy.length >= 2) {
@@ -330,7 +398,7 @@ const Core = (() => {
           const tail = sy.slice(k);
           if (k >= 1 && tail.length >= 1 && tail.length <= 2 && tail.every(s => h(s.bbox) < maxH * 0.72)) {
             const dollars = Number(sy.slice(0, k).map(s => s.text).join('')), c = tail.map(s => s.text).join('');
-            push(dollars*100 + (c.length === 2 ? Number(c) : Number(c)*10), maxH, lt, c.length === 2 ? 1.05 : 0.7, 'superscript'); return;
+            push(dollars*100 + (c.length === 2 ? Number(c) : Number(c)*10), maxH, c.length === 2 ? 1.05 : 0.7, 'superscript', w, cf); return;
           }
         }
         // 3) big dollars word followed by a smaller 2-digit cents word: "$4" "50"
@@ -338,26 +406,52 @@ const Core = (() => {
         if (nx) {
           // if the big word swallowed a misread of the cents (e.g. "$42." for "$4⁵⁰"), drop its last digit
           const overl = nx.bbox.x0 < w.bbox.x1 - hw * 0.1 && digits.length >= 2;
-          push(Number(overl ? digits.slice(0, -1) : digits)*100 + Number(digitsOf(nx)), hw, lt, 1.05, 'split'); return;
+          push(Number(overl ? digits.slice(0, -1) : digits)*100 + Number(digitsOf(nx)), hw, 1.05, 'split', w, cf, unionBox(w.bbox, nx.bbox)); return;
         }
         // skip if this word is itself the superscript cents of a bigger dollars word
         if (/^\d{2}$/.test(digits) && isCentsOfOther(w, hw)) return;
         // 4) "$450" or large "450" with no separator: most likely superscript cents got merged
-        if (digits.length >= 3 && (raw.startsWith('$') || hw > 0)) {
-          push(Number(digits.slice(0,-2))*100 + Number(digits.slice(-2)), hw, lt, raw.startsWith('$') ? 0.9 : 0.6, 'merged');
-          if (raw.startsWith('$')) push(Number(digits)*100, hw, lt, 0.35, 'whole');
-        } else if (raw.startsWith('$')) push(Number(digits)*100, hw, lt, 0.9, 'whole-dollars');
+        const prominent = !medH || hw >= medH * 1.5;
+        if (digits.length >= 3 && (raw.startsWith('$') || prominent)) {
+          push(Number(digits.slice(0,-2))*100 + Number(digits.slice(-2)), hw, raw.startsWith('$') ? 0.9 : 0.6, 'merged', w, cf);
+          if (raw.startsWith('$')) push(Number(digits)*100, hw, 0.35, 'whole', w, cf);
+        } else if (raw.startsWith('$')) push(Number(digits)*100, hw, 0.9, 'whole-dollars', w, cf);
       });
     });
     const agg = new Map();
-    cands.forEach(c => { const e = agg.get(c.cents); if (e) { e.score += c.score; e.votes++; } else agg.set(c.cents, Object.assign({ votes: 1 }, c)); });
+    cands.forEach(c => { const e = agg.get(c.cents); if (e) { e.score += c.score; e.votes++; if (!e.bbox) e.bbox = c.bbox; e.unit = e.unit || c.unit; e.was = e.was || c.was; } else agg.set(c.cents, Object.assign({ votes: 1 }, c)); });
     const uniq = [...agg.values()].sort((a,b) => b.score - a.score);
-    return Object.assign({ price: uniq.length ? uniq[0].cents : null, alternatives: uniq.slice(1, 4).map(c => c.cents), candidates: uniq }, extractTagText(lines));
+    const top = uniq[0], total = uniq.reduce((s,c) => s + c.score, 0);
+    lines.forEach(l => (l.words||[]).forEach(w => { delete w._line; }));
+    return Object.assign({
+      price: top ? top.cents : null,
+      alternatives: uniq.slice(1).filter(c => c.score >= top.score * 0.06).slice(0, 3).map(c => c.cents),
+      candidates: uniq,
+      priceBox: top ? top.bbox || null : null,
+      confidence: top && total ? top.score / total : 0,
+      multibuy
+    }, extractTagText(lines));
   }
+  // Fold extra readings of the same tag (e.g. a focused re-read of the price) into a first result as more votes.
+  function mergePriceReads(main, reads, weight){
+    weight = weight || 1.4;
+    const map = new Map(); ((main && main.candidates) || []).forEach(c => map.set(c.cents, Object.assign({}, c)));
+    (reads || []).forEach(rd => ((rd && rd.candidates) || []).forEach(c => {
+      const e = map.get(c.cents), add = c.score * weight;
+      if (e) { e.score += add; e.votes++; } else map.set(c.cents, Object.assign({}, c, { score: add, votes: 1, how: 'refine' }));
+    }));
+    const uniq = [...map.values()].sort((a,b) => b.score - a.score), top = uniq[0], total = uniq.reduce((s,c) => s + c.score, 0);
+    return Object.assign({}, main, {
+      price: top ? top.cents : null,
+      alternatives: uniq.slice(1).filter(c => c.score >= top.score * 0.06).slice(0, 3).map(c => c.cents),
+      candidates: uniq, priceBox: top ? top.bbox || null : null, confidence: top && total ? top.score / total : 0
+    });
+  }
+  function Core_parseMoney(s){ const t = String(s).replace(',', '.'); const n = parseFloat(t); return isFinite(n) ? Math.round(n*100) : null; }
 
   const SIZE_RE = /\b\d+(?:[.,]\d+)?\s*(g|kg|mg|ml|l|cl|oz|pk|pack|packs?|ea|sheets?|litres?|liters?)\b/i;
   const SIZE_ONLY_RE = /^\d+(?:[.,]\d+)?\s*(g|kg|mg|ml|l|cl|oz|pk|pack|packs?|ea|sheets?|litres?|liters?)$/i;
-  const NAME_NOISE_RE = /\b(was|save|saving|rrp|off|previously|special|offer|dropped|half|member|club|bonus|valid|until|ends?|barcode|sku|unit\s*price|www|http|\.com)\b/i;
+  const NAME_NOISE_RE = /\b(down\s*down|was|save|saving|rrp|off|previously|special|offer|dropped|half|member|club|bonus|valid|until|ends?|barcode|sku|unit\s*price|www|http|\.com)\b/i;
   function cleanTagLine(s){ return String(s||'').replace(/[|_~=*#<>«»{}\[\]]/g,' ').replace(/\s+/g,' ').trim(); }
   function compactDigits(s){ return String(s||'').replace(/(\d)\s+(?=\d)/g,'$1'); }
   function extractTagBarcode(lines){
@@ -379,11 +473,15 @@ const Core = (() => {
   function extractTagName(lines){
     const seen = new Set(); const rows = [];
     lines.forEach((l, idx) => {
-      const t = cleanTagLine(l.text || (l.words||[]).map(w => w.text).join(' '));
-      if (!t) return;
+      // drop words the reader itself was unsure about (when it reports confidence), then clean the line
+      const ws = l.words || [], good = ws.filter(w => w.conf == null || w.conf >= 45);
+      const confs = ws.filter(w => w.conf != null).map(w => w.conf);
+      const lineConf = confs.length ? confs.reduce((a, b) => a + b, 0) / confs.length : 100;
+      const t = cleanTagLine(ws.length && ws.some(w => w.conf != null) ? good.map(w => w.text).join(' ') : (l.text || ws.map(w => w.text).join(' ')));
+      if (!t || lineConf < 40) return;
       const key = t.toLowerCase(); if (seen.has(key)) return; seen.add(key);
       const letters = t.replace(/[^A-Za-z]/g,'').length;
-      rows.push({ text: t, y: l.bbox ? l.bbox.y0 : idx * 10, idx, letters, ratio: letters / t.length });
+      rows.push({ text: t, y: l.bbox ? l.bbox.y0 : idx * 10, idx, letters, ratio: letters / t.length, conf: lineConf });
     });
     const isPrice = s => /\$/.test(s) || /\d[.,]\d{2}/.test(s);
     const isUnit = s => UNIT_RE.test(s);
@@ -396,7 +494,13 @@ const Core = (() => {
     cands.forEach(c => {
       if (chosen.length >= 2) return;
       const cl = c.text.toLowerCase();
+      const toks = s => s.toLowerCase().split(/\s+/).filter(x => x.length > 1);
+      const same = o => { const a = toks(c.text), b = toks(o.text); if (!a.length || !b.length) return false;
+        const hit = a.filter(x => b.some(y => x === y || (x.length > 3 && y.length > 3 && (x.includes(y) || y.includes(x))))).length;   // "okani Greek Yogurt" ~ "Chobani Greek Yogurt"
+        return hit / Math.min(a.length, b.length) >= 0.6; };
       if (chosen.some(o => o.text.toLowerCase().includes(cl) || cl.includes(o.text.toLowerCase()))) return;
+      const dup = chosen.find(same);
+      if (dup) { if (c.conf > dup.conf + 10) chosen[chosen.indexOf(dup)] = c; return; }
       chosen.push(c);
     });
     chosen.sort((a,b) => (a.y - b.y) || (a.idx - b.idx));
@@ -427,7 +531,7 @@ const Core = (() => {
     return list.map(s => ({ id: s.id, label: s.label, url: s.href(q) }));
   }
 
-  return { parsePriceTag, KEY, DEFAULT_STORES, slug, blank, parsePrice, fmt, checksumOk, expandUPCE, normalize, isValidScan,
+  return { parsePriceTag, mergePriceReads, KEY, DEFAULT_STORES, slug, blank, parsePrice, fmt, checksumOk, expandUPCE, normalize, isValidScan,
     load, save, stores, storeById, addStore, removeStore, book, trolley, getPrice, setPrice, deletePrice, noBarcodeKey,
     addToTrolley, setQty, removeItem, clearTrolley, totals, budgetStatus, exportData, importData, today, onlinePriceLinks };
 })();
@@ -597,53 +701,289 @@ function pickPhoto(){
     inp.click();
   });
 }
-async function prepImage(file, max=1600){
+// ---- photo helpers ----
+async function loadPhoto(file){
   const url = URL.createObjectURL(file);
-  const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
-  const sc = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-  const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth * sc); c.height = Math.round(img.naturalHeight * sc);
-  const g = c.getContext('2d'); g.drawImage(img, 0, 0, c.width, c.height);
-  const d = g.getImageData(0, 0, c.width, c.height), p = d.data;
-  for (let i = 0; i < p.length; i += 4) { let y = 0.299*p[i] + 0.587*p[i+1] + 0.114*p[i+2]; y = Math.max(0, Math.min(255, (y - 128) * 1.4 + 128)); p[i] = p[i+1] = p[i+2] = y; }
-  g.putImageData(d, 0, 0);
-  URL.revokeObjectURL(url);
-  return { canvas: c, thumb: c.toDataURL('image/jpeg', 0.6), scale: sc };
+  const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('couldn\'t open that photo')); i.src = url; });
+  return { img, url, w: img.naturalWidth, h: img.naturalHeight, release(){ try { URL.revokeObjectURL(url); } catch(e){} } };
 }
-function ocrToLines(data, k=1, lines=[]){
-  const sb = b => b && ({ x0: b.x0*k, y0: b.y0*k, x1: b.x1*k, y1: b.y1*k });
-  (data.lines || []).forEach(l => lines.push({ text: l.text, bbox: sb(l.bbox), words: (l.words||[]).map(w => ({ text: w.text, bbox: sb(w.bbox), symbols: (w.symbols||[]).map(s => ({ text: s.text, bbox: sb(s.bbox) })) })) }));
+// Draw the photo (or a crop of it, in photo pixels) onto a canvas at the given scale.
+function drawPhoto(photo, scale, crop){
+  const sx = crop ? Math.max(0, Math.round(crop.x)) : 0, sy = crop ? Math.max(0, Math.round(crop.y)) : 0;
+  const sw = crop ? Math.min(photo.w - sx, Math.round(crop.w)) : photo.w, sh = crop ? Math.min(photo.h - sy, Math.round(crop.h)) : photo.h;
+  const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(sw * scale)); c.height = Math.max(1, Math.round(sh * scale));
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(photo.img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  return c;
+}
+// Greyscale + auto-levels (stretches the 1st-99th percentile to full range, which rescues dim or washed-out
+// shelf lighting). Optional unsharp mask for slightly soft photos; optional black/white for the price crop.
+function enhance(canvas, opts){
+  opts = opts || {};
+  const g = canvas.getContext('2d'), W = canvas.width, H = canvas.height, d = g.getImageData(0, 0, W, H), p = d.data, n = W * H;
+  let Y = new Float32Array(n); const hist = new Uint32Array(256);
+  for (let i = 0, j = 0; i < n; i++, j += 4) { const y = 0.299*p[j] + 0.587*p[j+1] + 0.114*p[j+2]; Y[i] = y; hist[y|0]++; }
+  let lo = 0, hi = 255, acc = 0;
+  while (lo < 254 && (acc += hist[lo]) < n * 0.01) lo++;
+  acc = 0; while (hi > lo + 20 && (acc += hist[hi]) < n * 0.01) hi--;
+  const k = 255 / Math.max(20, hi - lo);
+  for (let i = 0; i < n; i++) Y[i] = Math.max(0, Math.min(255, (Y[i] - lo) * k));
+  if (opts.sharpen) {
+    const S = new Float32Array(n);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = y*W + x; if (x === 0 || y === 0 || x === W-1 || y === H-1) { S[i] = Y[i]; continue; }
+      S[i] = Math.max(0, Math.min(255, Y[i] * 2.2 - (Y[i-1] + Y[i+1] + Y[i-W] + Y[i+W]) * 0.3));
+    }
+    Y = S;
+  }
+  if (opts.binarize) {
+    const h2 = new Uint32Array(256); for (let i = 0; i < n; i++) h2[Y[i]|0]++;
+    let sum = 0; for (let t = 0; t < 256; t++) sum += t * h2[t];
+    let wB = 0, sB = 0, best = 0, thr = 128;
+    for (let t = 0; t < 256; t++) { wB += h2[t]; if (!wB) continue; const wF = n - wB; if (!wF) break; sB += t * h2[t];
+      const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF); if (v > best) { best = v; thr = t; } }
+    let dark = 0; for (let i = 0; i < n; i++) if (Y[i] <= thr) dark++;
+    const invert = dark > n * 0.5;   // text is the minority colour: make it black on white
+    for (let i = 0; i < n; i++) { const isDark = Y[i] <= thr; Y[i] = (isDark !== invert) ? 0 : 255; }
+  }
+  for (let i = 0, j = 0; i < n; i++, j += 4) { p[j] = p[j+1] = p[j+2] = Y[i]; p[j+3] = 255; }
+  g.putImageData(d, 0, 0);
+  return canvas;
+}
+function padCanvas(c, m){
+  const o = document.createElement('canvas'); o.width = c.width + 2*m; o.height = c.height + 2*m;
+  const g = o.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, o.width, o.height); g.drawImage(c, m, m); return o;
+}
+function ocrToLines(data, k=1, lines=[], ox=0, oy=0){
+  const sb = b => b && ({ x0: (b.x0-ox)*k, y0: (b.y0-oy)*k, x1: (b.x1-ox)*k, y1: (b.y1-oy)*k });
+  (data.lines || []).forEach(l => lines.push({ text: l.text, bbox: sb(l.bbox), words: (l.words||[]).map(w => ({ text: w.text, conf: w.confidence, bbox: sb(w.bbox), symbols: (w.symbols||[]).map(s => ({ text: s.text, bbox: sb(s.bbox) })) })) }));
   return { lines };
+}
+// Barcode in the same photo: native BarcodeDetector where there is one, otherwise the ZXing library the
+// live scanner already uses (iPhone Safari has no BarcodeDetector). Only real retail codes with a valid check
+// digit are accepted. Never throws: returns null when there is nothing readable.
+const RETAIL_FORMATS = ['ean_13','ean_8','upc_a','upc_e'];
+function pickBarcode(results){
+  const found = [];
+  (results || []).forEach(r => {
+    const raw = String(r.rawValue || '').replace(/\D/g, ''); if (!raw) return;
+    const fmt = r.format || '';
+    if (fmt && !RETAIL_FORMATS.includes(fmt) && !(/^code_128$/.test(fmt) && /^\d{8,14}$/.test(raw))) return;
+    const code = Core.normalize(raw, fmt); if (code && Core.checksumOk(code)) found.push(code);
+  });
+  found.sort((a, b) => (/^93/.test(b) - /^93/.test(a)) || (b.length - a.length));
+  return found[0] || null;
+}
+async function findTagBarcode(photo){
+  try {
+    await getDetector(true);
+    if (!bdInfo) return null;
+    const fmts = RETAIL_FORMATS.filter(f => bdInfo.fmts.includes(f));
+    if (!fmts.length) return null;
+    const det = new bdInfo.BD({ formats: fmts });
+    const tryCanvas = async c => { try { return pickBarcode(await det.detect(c)); } catch(e){ return null; } };
+    const maxSide = Math.max(photo.w, photo.h), sc = Math.min(1, 3200 / maxSide);
+    const full = drawPhoto(photo, sc);
+    let code = await tryCanvas(full); if (code) return code;
+    code = await tryCanvas(enhance(drawPhoto(photo, sc), { sharpen: true })); if (code) return code;
+    // small barcodes: look at overlapping halves/quarters at full resolution
+    const tw = photo.w * 0.6, th = photo.h * 0.6, tiles = [];
+    for (const fy of [0, 0.4]) for (const fx of [0, 0.4]) tiles.push({ x: photo.w * fx, y: photo.h * fy, w: tw, h: th });
+    for (const t of tiles) {
+      const s = Math.min(2, 2400 / Math.max(t.w, t.h));
+      code = await tryCanvas(drawPhoto(photo, s, t)); if (code) return code;
+      code = await tryCanvas(enhance(drawPhoto(photo, s, t), { sharpen: true })); if (code) return code;
+    }
+    return null;
+  } catch(e){ return null; }
+}
+// Second, focused read: crop around the price the first pass chose, blow it up, black-and-white it, and read
+// just digits. Its result is merged in as another vote (it can confirm or overturn the first pass).
+// Tag prices often have small raised cents ("$4" with a little "50"), which the reader garbles when it sees them
+// together, so the crop is split into the big-dollars part and the small cents part and each is read alone.
+function inkBoxes(c){
+  const W = c.width, H = c.height, p = c.getContext('2d').getImageData(0, 0, W, H).data, lab = new Int32Array(W*H), boxes = [], stack = [];
+  for (let s = 0; s < W*H; s++) {
+    if (lab[s] || p[s*4] > 127) continue;
+    const id = boxes.length + 1; let x0 = W, y0 = H, x1 = 0, y1 = 0, area = 0; stack.push(s); lab[s] = id;
+    while (stack.length) {
+      const i = stack.pop(), x = i % W, y = (i - x) / W; area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+        const j = ny*W + nx; if (!lab[j] && p[j*4] <= 127) { lab[j] = id; stack.push(j); }
+      }
+    }
+    boxes.push({ x0, y0, x1: x1 + 1, y1: y1 + 1, area });
+  }
+  return boxes;
+}
+function subCanvas(c, b, pad){
+  const x0 = Math.max(0, b.x0 - pad), y0 = Math.max(0, b.y0 - pad), x1 = Math.min(c.width, b.x1 + pad), y1 = Math.min(c.height, b.y1 + pad);
+  const o = document.createElement('canvas'); o.width = x1 - x0; o.height = y1 - y0;
+  const g = o.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, o.width, o.height); g.drawImage(c, x0, y0, o.width, o.height, 0, 0, o.width, o.height);
+  return padCanvas(o, 20);
+}
+async function readDigits(w, canvas, psm){
+  await w.setParameters({ tessedit_pageseg_mode: psm || '7', tessedit_char_whitelist: '0123456789.,$' });
+  return (await w.recognize(canvas)).data;
+}
+// Fallback when the text reader found no trustworthy price: find the biggest digit-shaped glyph cluster by shape alone
+// (the selling price is the largest print on any tag). Returns boxes in big-image coordinates.
+function inkPriceRegions(photo, bigScale){
+  const sc = Math.min(1, 900 / Math.max(photo.w, photo.h)), c = enhance(drawPhoto(photo, sc));
+  const W = c.width, H = c.height, src = c.getContext('2d').getImageData(0, 0, W, H), p = src.data;
+  const I = new Float64Array((W+1)*(H+1));                                         // integral image for local mean
+  for (let y = 0; y < H; y++) { let row = 0; for (let x = 0; x < W; x++) { row += p[(y*W+x)*4]; I[(y+1)*(W+1)+x+1] = I[y*(W+1)+x+1] + row; } }
+  const r = Math.max(8, Math.round(Math.min(W, H) / 7));
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const x0 = Math.max(0, x-r), x1 = Math.min(W, x+r+1), y0 = Math.max(0, y-r), y1 = Math.min(H, y+r+1);
+    const mean = (I[y1*(W+1)+x1] - I[y0*(W+1)+x1] - I[y1*(W+1)+x0] + I[y0*(W+1)+x0]) / ((x1-x0)*(y1-y0));
+    const v = p[(y*W+x)*4] < mean * 0.78 ? 0 : 255, i = (y*W+x)*4; p[i] = p[i+1] = p[i+2] = v; p[i+3] = 255;
+  }
+  c.getContext('2d').putImageData(src, 0, 0);
+  const blobs = inkBoxes(c).filter(b => { const bh = b.y1 - b.y0, bw = b.x1 - b.x0;
+    return b.x0 > 1 && b.y0 > 1 && b.x1 < W-1 && b.y1 < H-1 && bh > H * 0.03 && bh < H * 0.45 && bw >= bh * 0.1 && bw <= bh * 1.5 && b.area >= bw * bh * 0.15; });
+  const used = new Set(), regions = [];
+  blobs.slice().sort((a, b) => (b.y1 - b.y0) - (a.y1 - a.y0)).forEach(seed => {
+    if (used.has(seed) || regions.length >= 2) return;
+    const sh = seed.y1 - seed.y0, cy = (seed.y0 + seed.y1) / 2, grp = [seed]; used.add(seed);
+    let grew = true;
+    while (grew) { grew = false;
+      blobs.forEach(b => { if (used.has(b)) return; const bh = b.y1 - b.y0, bcy = (b.y0 + b.y1) / 2;
+        if (bh < sh * 0.35 || Math.abs(bcy - cy) > sh * 0.75) return;
+        const near = grp.some(g => Math.max(b.x0 - g.x1, g.x0 - b.x1) < sh * 0.9);
+        if (near) { grp.push(b); used.add(b); grew = true; } }); }
+    if (grp.length >= 2) regions.push({ x0: Math.min(...grp.map(g => g.x0)), y0: Math.min(...grp.map(g => g.y0)), x1: Math.max(...grp.map(g => g.x1)), y1: Math.max(...grp.map(g => g.y1)) });
+  });
+  const k = bigScale / sc;
+  return regions.map(b => ({ x0: b.x0 * k, y0: b.y0 * k, x1: b.x1 * k, y1: b.y1 * k }));
+}
+async function refinePrice(w, photo, bigScale, boxes){
+  const out = [];
+  for (const box of boxes) {
+    const bw = (box.x1 - box.x0) / bigScale, bh = (box.y1 - box.y0) / bigScale;
+    if (!(bw > 4 && bh > 4)) continue;
+    const padX = bw * 0.35 + bh * 0.2, padY = bh * 0.3;
+    const crop = { x: box.x0 / bigScale - padX, y: box.y0 / bigScale - padY, w: bw + padX * 2, h: bh + padY * 2 };
+    const s = Math.max(0.4, Math.min(4, 230 / bh));
+    const c = enhance(drawPhoto(photo, s, crop), { binarize: true });
+    const ink = inkBoxes(c).filter(b => b.area > 12 && b.x0 > 1 && b.y0 > 1 && b.x1 < c.width - 1 && b.y1 < c.height - 1);   // blobs touching the edge are the tag border / background
+    if (!ink.length) continue;
+    const maxH = Math.max(...ink.map(b => b.y1 - b.y0));
+    const big = ink.filter(b => (b.y1 - b.y0) >= maxH * 0.7);
+    const refH = big.map(b => b.y1 - b.y0).sort((a, b) => a - b)[Math.floor(big.length / 2)];
+    const bx = { x0: Math.min(...big.map(b => b.x0)), y0: Math.min(...big.map(b => b.y0)), x1: Math.max(...big.map(b => b.x1)), y1: Math.max(...big.map(b => b.y1)) };
+    const sup = ink.filter(b => { const hh = b.y1 - b.y0; return hh >= refH * 0.2 && hh < refH * 0.7 && b.x0 >= bx.x1 - refH * 0.15 && b.y0 <= bx.y0 + refH * 0.4; });
+    const heightBig = maxH / s * bigScale;
+    if (sup.length >= 1 && sup.length <= 2) {
+      const sx = { x0: Math.min(...sup.map(b => b.x0)), y0: Math.min(...sup.map(b => b.y0)), x1: Math.max(...sup.map(b => b.x1)), y1: Math.max(...sup.map(b => b.y1)) };
+      const dd = (await readDigits(w, subCanvas(c, bx, 8))).text.replace(/[^\d]/g, '');
+      const cc = (await readDigits(w, subCanvas(c, sx, 8))).text.replace(/[^\d]/g, '');
+      if (dd && dd.length <= 4 && cc.length === 2) out.push({ candidates: [{ cents: Number(dd) * 100 + Number(cc), score: heightBig * 1.26, votes: 1, how: 'refine-split' }] });
+      continue;
+    }
+    const d = await readDigits(w, padCanvas(c, 24), '7');
+    // a plain "$21.99": the reader often drops the small decimal point, so look for it in the ink
+    const dot = ink.find(b => (b.y1 - b.y0) < refH * 0.3 && (b.x1 - b.x0) < refH * 0.35 && b.y1 >= bx.y1 - refH * 0.2 && b.x0 > bx.x0 && b.x1 < bx.x1);
+    const dd = d.text.replace(/[^\d]/g, '');
+    if (dot && dd.length >= 3 && dd.length <= 6) { out.push({ candidates: [{ cents: Number(dd), score: heightBig * 1.26, votes: 1, how: 'refine-dot' }] }); continue; }
+    out.push(Core.parsePriceTag(ocrToLines(d, bigScale / s)));
+  }
+  await w.setParameters({ tessedit_char_whitelist: '' });
+  return out;
+}
+// Reads name/price/barcode-text from one upright photo: three passes at different sizes, then the focused price re-read.
+async function readTagText(w, photo, say){
+  const sc = max => Math.min(1, max / Math.max(photo.w, photo.h));
+  const mk = (max, o) => { const s = sc(max), c = enhance(drawPhoto(photo, s), o); return { canvas: c, scale: s }; };
+  const big = mk(1600), mid = mk(900, { sharpen: true }), small = mk(480);
+  // several passes: full size (sparse text) catches small print and the name; smaller copies
+  // read as a block catch the big price digits, which the reader often misses at full size.
+  const passes = [[big, '11'], [mid, '6'], [small, '6']];
+  let lines = [], texts = [];
+  await w.setParameters({ tessedit_char_whitelist: '' });
+  for (let i = 0; i < passes.length; i++) {
+    const [img, psm] = passes[i];
+    say('<span class="spin"></span> Reading price tag… step ' + (i+1) + ' of ' + (passes.length + 1));
+    await w.setParameters({ tessedit_pageseg_mode: psm });
+    const d = (await w.recognize(img.canvas)).data;
+    ocrToLines(d, big.scale / img.scale, lines); texts.push(d.text);
+  }
+  let r = Core.parsePriceTag({ lines });
+  // focused re-read of the price itself
+  try {
+    say('<span class="spin"></span> Reading price tag… step ' + (passes.length + 1) + ' of ' + (passes.length + 1));
+    const boxes = r.candidates.filter(c => c.bbox && !c.unit && !c.was).slice(0, r.confidence < 0.6 ? 2 : 1).map(c => c.bbox);
+    const top = r.candidates[0];
+    // the biggest print on the tag is normally the price. If the text reader found no trustworthy price (or only a
+    // price printed much smaller than that big print), also read the biggest glyph cluster by shape.
+    const iou = (a, b) => { const ix = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0)), iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0)), i = ix*iy; return i / ((a.x1-a.x0)*(a.y1-a.y0) + (b.x1-b.x0)*(b.y1-b.y0) - i); };
+    const weak = r.price == null || !top || top.unit || top.was || r.confidence < 0.5;
+    const ink = inkPriceRegions(photo, big.scale).filter(b => !boxes.some(o => iou(o, b) > 0.5));
+    const tiny = !weak && !r.multibuy && top.bbox && ink.length && (ink[0].y1 - ink[0].y0) > 2.2 * (top.bbox.y1 - top.bbox.y0);
+    const reads = boxes.length ? await refinePrice(w, photo, big.scale, boxes) : [];
+    if (reads.length) r = Core.mergePriceReads(r, reads);
+    if ((weak || tiny) && ink.length) {
+      const reads2 = await refinePrice(w, photo, big.scale, ink);
+      reads2.forEach(rd => (rd.candidates || []).forEach(c => { c.score *= 0.8; }));
+      if (reads2.length) r = Core.mergePriceReads(r, reads2);
+    }
+  } catch(e){ /* the first reading stands */ }
+  r.text = texts.join('\n---\n');
+  return r;
+}
+function turnPhoto(photo, deg){
+  const c = document.createElement('canvas'); c.width = photo.h; c.height = photo.w;
+  const g = c.getContext('2d'); g.translate(c.width/2, c.height/2); g.rotate(deg * Math.PI/180); g.drawImage(photo.img, -photo.w/2, -photo.h/2);
+  return { img: c, w: c.width, h: c.height, release(){} };
 }
 // Opens camera, reads the tag; resolves {price, alternatives, name, barcode, thumb} or null. Never adds anything by itself.
 // Pass a pre-picked file to skip the camera prompt (so the Tag button can open it in the same tap).
 async function snapPriceTag(statusEl, preFile){
   const hadCam = !!stream; if (hadCam) suspendCamera();
+  let photo = null;
   try {
     const file = preFile !== undefined ? preFile : await pickPhoto(); if (!file) return null;
     const say = h => { if (statusEl) statusEl.innerHTML = h; };
     say('<span class="spin"></span> Reading price tag… (first time downloads the reader, ~10 sec)');
-    const big = await prepImage(file, 1600), mid = await prepImage(file, 640), small = await prepImage(file, 400);
+    photo = await loadPhoto(file);
+    // barcode search runs on the same photo while the text reader warms up
+    const barcodeP = findTagBarcode(photo);
+    const thumbC = document.createElement('canvas'); { const s = Math.min(1, 800 / Math.max(photo.w, photo.h)); thumbC.width = Math.round(photo.w*s); thumbC.height = Math.round(photo.h*s); thumbC.getContext('2d').drawImage(photo.img, 0, 0, thumbC.width, thumbC.height); }
+    const thumb = thumbC.toDataURL('image/jpeg', 0.6);
     const w = await getOcr((st, pr) => say('<span class="spin"></span> Reading price tag… ' + Math.round(pr*100) + '%'));
-    // several passes: full size (sparse text) catches small print and the name; smaller copies
-    // read as a block catch the big price digits, which the reader often misses at full size.
-    const passes = [[big, '11'], [mid, '6'], [small, '6']];
-    let lines = [], texts = [];
-    for (let i = 0; i < passes.length; i++) {
-      const [img, psm] = passes[i];
-      say('<span class="spin"></span> Reading price tag… step ' + (i+1) + ' of ' + passes.length);
-      await w.setParameters({ tessedit_pageseg_mode: psm });
-      const d = (await w.recognize(img.canvas)).data;
-      ocrToLines(d, big.scale / img.scale, lines); texts.push(d.text);
+    let r = await readTagText(w, photo, say);
+    if (r.price == null) {
+      // nothing readable upright: the tag may be turned sideways, so try a quarter turn each way
+      for (const deg of [90, -90]) {
+        say('<span class="spin"></span> Reading price tag… turning the photo');
+        const rr = await readTagText(w, turnPhoto(photo, deg), say);
+        const good = rr.price != null && rr.candidates[0] && !rr.candidates[0].unit && !rr.candidates[0].was;
+        if (good) { r = rr; break; }
+        if (rr.price != null && r.price == null) r = rr;
+      }
     }
-    const r = Core.parsePriceTag({ lines });
-    const thumb = big.thumb, data = { text: texts.join('\n---\n') };
-    r.thumb = thumb; r.text = data.text; window.TrolleyApp.lastOcr = r;
-    say(r.price != null ? '📸 Found <b>' + Core.fmt(r.price) + '</b>. Check it matches the tag before adding.' : '📸 Couldn\'t read a price from that photo. Type it in, or try again closer and straight-on.');
+    const bc = await barcodeP.catch(() => null);
+    if (bc) { r.barcodeText = r.barcode; r.barcode = bc; r.barcodeSource = 'photo'; }
+    else if (r.barcode) r.barcodeSource = 'text';
+    r.thumb = thumb; window.TrolleyApp.lastOcr = r;
+    say(tagStatusHtml(r));
     return r;
   } catch(e) {
     if (statusEl) statusEl.innerHTML = '📸 Price tag reader unavailable (' + esc(e.message || e) + '). Type the price instead.';
     return null;
-  } finally { if (hadCam) resumeCamera(); }
+  } finally { if (photo) photo.release(); if (hadCam) resumeCamera(); }
+}
+function tagStatusHtml(r, storeId){
+  const bits = [];
+  if (r.name) bits.push('<b>' + esc(r.name) + '</b>');
+  if (r.price != null) bits.push('<b>' + Core.fmt(r.price) + '</b>');
+  if (r.barcode) bits.push('barcode ' + esc(r.barcode));
+  if (!bits.length) return '📸 Couldn\'t read a price from that photo. Type it in, or try again closer and straight-on.';
+  let h = '📸 Found ' + bits.join(' · ') + '. Check it matches the tag before adding.';
+  if (r.price != null && r.confidence < 0.55) h += ' <b>Not sure about the price, please check it.</b>';
+  if (r.multibuy) h += ' Multi-buy seen: ' + r.multibuy.qty + ' for ' + Core.fmt(r.multibuy.total) + (r.price === r.multibuy.each ? ' (price shown is per item).' : ' (price shown is the single-item price).');
+  return h;
 }
 function wireSnap(el, priceSel, nameSel){
   const btn = el.querySelector('[data-a=snap]'), st = el.querySelector('.snapStatus'), alts = el.querySelector('.snapAlts');
@@ -659,6 +999,8 @@ function wireSnap(el, priceSel, nameSel){
     if (ni && !ni.value.trim() && r.name) ni.value = r.name;
     const ci = el.querySelector('#mCode'), wrap = el.querySelector('#mCodeWrap');
     if (ci && r.barcode && !ci.value.trim()) { ci.value = r.barcode; if (wrap) wrap.classList.remove('hidden'); }
+    st.innerHTML = tagStatusHtml(r);
+    if (r.price != null) pi.classList.toggle('warn', r.confidence < 0.55);
     alts.innerHTML = r.alternatives.length ? '<span class="muted">Other prices seen:</span> ' + r.alternatives.map(c => '<button data-c="'+c+'">'+Core.fmt(c)+'</button>').join('') : '';
     alts.querySelectorAll('[data-c]').forEach(b => b.onclick = () => { pi.value = (Number(b.dataset.c)/100).toFixed(2); });
     pi.focus();
@@ -675,7 +1017,11 @@ function submitAddItem(el, storeId, q, close){
   const code = raw ? (Core.normalize(raw) || raw) : null;
   const key = code || Core.noBarcodeKey(nm);
   const save = !el.querySelector('#mSave') || el.querySelector('#mSave').checked;
-  if (save) Core.setPrice(S, storeId, key, nm, c);
+  if (save) {
+    // linking a barcode to an item that was saved by name before: move it so future scans find it
+    if (code) { const nbk = Core.noBarcodeKey(nm); if (nbk !== key && S.priceBook[storeId] && S.priceBook[storeId][nbk]) Core.deletePrice(S, storeId, nbk); }
+    Core.setPrice(S, storeId, key, nm, c);
+  }
   if (code) S.products[code] = { name: nm, image: null };
   Core.addToTrolley(S, storeId, { key, barcode: code, name: nm, price: c, qty: q });
   persist(); render(); toast('Added ' + nm);
@@ -685,18 +1031,29 @@ function altPriceChips(r){
   return r.alternatives && r.alternatives.length ? '<div class="chips snapAlts"><span class="muted">Other prices seen:</span> ' + r.alternatives.map(c => '<button data-c="'+c+'">'+Core.fmt(c)+'</button>').join('')+'</div>' : '<div class="chips snapAlts"></div>';
 }
 function mountSnapConfirm(el, close, storeId, r){
+  const store = (Core.storeById(S, storeId)||{}).name || 'this store';
+  const code = r.barcode ? (Core.normalize(r.barcode) || r.barcode) : '';
+  // a barcode we already know at this store: use its saved name/price to fill any gaps, and say so
+  const known = code ? Core.getPrice(S, storeId, code) : null;
+  if (known) { if (!r.name) r.name = known.name; if (r.price == null) r.price = known.price; }
   const priceVal = r.price != null ? (r.price/100).toFixed(2) : '';
   const found = (r.name || r.price != null)
-    ? '📸 Found ' + (r.name ? '<b>'+esc(r.name)+'</b>' : 'this item') + (r.price != null ? ' · <b>'+Core.fmt(r.price)+'</b>' : '') + '. Check it matches the tag before adding.'
+    ? tagStatusHtml(r)
     : '📸 Couldn\'t read a name or price from that photo. Type them in, or try again closer and straight-on.';
+  let bcNote = '';
+  if (code) {
+    bcNote = '<div class="bcNote muted" id="bcNote">' + (r.barcodeSource === 'photo' ? '▮▮▮ Barcode read from the photo' : '🔢 Barcode read from the printed number') +
+      (known ? ' · 🔗 already saved at ' + esc(store) + ' as <b>' + esc(known.name) + '</b> at <b>' + Core.fmt(known.price) + '</b>' + (r.price != null && r.price !== known.price ? ' (this tag says ' + Core.fmt(r.price) + ', adding will update it)' : '') : ' · adding will remember this price for future scans') + '</div>';
+  }
+  const lowConf = r.price != null && r.confidence < 0.55;
   el.innerHTML = '<h2>Add from price tag</h2>'+
     '<p class="muted">Check this matches the shelf tag, then add it.</p>'+
     (r.thumb ? '<img class="snapThumb" src="'+esc(r.thumb)+'" alt="Price tag photo">' : '')+
     '<div class="snapStatus muted">'+found+'</div>'+
     '<label class="f">Name</label><input class="t" id="mName" placeholder="e.g. Bananas 1kg" value="'+esc(r.name||'')+'" autocomplete="off">'+
-    '<label class="f">Barcode (if on the tag)</label><input class="t" id="mCode" inputmode="numeric" pattern="[0-9]*" placeholder="Optional" value="'+esc(r.barcode||'')+'" autocomplete="off">'+
-    '<label class="f">Shelf price at '+esc((Core.storeById(S,storeId)||{}).name||'this store')+' (GST incl.)</label>'+
-    '<input class="t price" id="mPrice" inputmode="decimal" enterkeyhint="done" placeholder="$0.00" value="'+priceVal+'" autocomplete="off">'+
+    '<label class="f">Barcode (if on the tag)</label><input class="t" id="mCode" inputmode="numeric" pattern="[0-9]*" placeholder="Optional" value="'+esc(code)+'" autocomplete="off">'+bcNote+
+    '<label class="f">Shelf price at '+esc(store)+' (GST incl.)</label>'+
+    '<input class="t price'+(lowConf?' warn':'')+'" id="mPrice" inputmode="decimal" enterkeyhint="done" placeholder="$0.00" value="'+priceVal+'" autocomplete="off">'+
     altPriceChips(r)+
     onlineLinksHtml(storeId, r.name, r.barcode)+
     '<label class="f">Quantity</label><div class="qty" style="width:max-content"><button data-q="-1">−</button><span id="mQty">1</span><button data-q="1">+</button></div>'+
@@ -916,7 +1273,7 @@ function renderSettings(){
     '<li>Allow camera access when asked. If you said no, re-enable it in your browser\'s site settings.</li>'+
     '<li>Product names come from Open Food Facts. If a product isn\'t found, just type the name once.</li>'+
     '<li>Tap a price in the trolley to fix it if the shelf price has changed.</li>'+
-    '<li>📸 Snap price tag reads the name, price and any barcode from a photo of the shelf ticket, then asks you to check and add. Hold the phone straight-on and fill the photo with the ticket.</li></ul></div>';
+    '<li>📸 Snap price tag reads the name, price and barcode from one photo of the shelf ticket, then asks you to check and add. Hold the phone straight-on, fill the photo with the ticket, and keep the barcode sharp and in the shot.</li></ul><p class="muted" style="margin:10px 0 0;font-size:12px">Version '+APP_VERSION+'</p></div>';
   $('#onlinePriceChk').onchange = e => { S.showOnlinePriceLinks = e.target.checked; persist(); };
   $('#expBtn').onclick = exportBackup;
   $('#impBtn').onclick = () => $('#importFile').click();
@@ -942,20 +1299,23 @@ $('#importFile').onchange = async e => {
 };
 
 /* ================= Scanner ================= */
+let bdInfo = null, bdFailedAt = 0;
 let stream = null, detector = null, scanning = false, paused = false, lastCode = '', lastTime = 0, candidate = '', candCount = 0, loopTimer = null;
 const FORMATS = ['ean_13','ean_8','upc_a','upc_e','code_128','code_39','itf'];
 function setScanMsg(h){ $('#scMsg').innerHTML = h; }
-async function getDetector(){
+async function getDetector(quiet){
   if (detector) return detector;
+  if (quiet && bdFailedAt && Date.now() - bdFailedAt < 60000) throw new Error('scanner library unavailable');
+  const say = h => { if (!quiet) setScanMsg(h); };
   let BD = window.BarcodeDetector, fmts = FORMATS;
   try { if (BD) { const sup = await BD.getSupportedFormats(); fmts = FORMATS.filter(f => sup.includes(f)); if (!fmts.includes('ean_13')) BD = null; } } catch(e){ BD = null; }
   if (!BD) {
-    setScanMsg('<span class="spin"></span> Loading scanner…');
+    say('<span class="spin"></span> Loading scanner…');
     let mod = null;
     for (const u of ['https://cdn.jsdelivr.net/npm/barcode-detector@3.2.4/dist/es/ponyfill.js', 'https://unpkg.com/barcode-detector@3.2.4/dist/es/ponyfill.js']) {
       try { mod = await import(u); break; } catch(e){}
     }
-    if (!mod) throw new Error('scanner library failed to load');
+    if (!mod) { bdFailedAt = Date.now(); throw new Error('scanner library failed to load'); }
     // load the decoder (WebAssembly), trying a couple of CDNs
     let ready = false;
     for (const cdn of ['https://cdn.jsdelivr.net/npm', 'https://unpkg.com', 'https://fastly.jsdelivr.net/npm']) {
@@ -965,9 +1325,10 @@ async function getDetector(){
         ready = true; break;
       } catch(e){}
     }
-    if (!ready) throw new Error('decoder failed to load');
+    if (!ready) { bdFailedAt = Date.now(); throw new Error('decoder failed to load'); }
     BD = mod.BarcodeDetector; fmts = FORMATS;
   }
+  bdInfo = { BD, fmts };
   detector = new BD({ formats: fmts });
   return detector;
 }
@@ -1059,7 +1420,7 @@ try {
   $('#manifestLink').href = URL.createObjectURL(new Blob([JSON.stringify(m)], { type: 'application/manifest+json' }));
 } catch(e){}
 
-window.TrolleyApp = { Core, Lookup, get state(){ return S; }, handleCode, render };
+window.TrolleyApp = { version: APP_VERSION, Core, Lookup, get state(){ return S; }, handleCode, render };
 render();
 if (!cur()) storePicker(true);
 </script>
