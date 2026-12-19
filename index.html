@@ -154,11 +154,11 @@ small.note{display:block;color:var(--mut);margin-top:8px;font-size:13px}
 
 <script>
 "use strict";
-const APP_VERSION = '2026-12-19 dollar-fix';
+const APP_VERSION = '2026-12-19 target';
 /* ================= Core logic (pure, testable) ================= */
 const Core = (() => {
   const KEY = 'trolleyScanner.v1';
-  const DEFAULT_STORES = ['Costco','Coles','Woolworths','Aldi','IGA','Kmart','Big W','Bunnings','Chemist Warehouse']
+  const DEFAULT_STORES = ['Costco','Coles','Woolworths','Aldi','IGA','Kmart','Target','Big W','Bunnings','Chemist Warehouse']
     .map(n => ({ id: slug(n), name: n, builtin: true }));
   function slug(s){ return String(s).toLowerCase().trim().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'') || 'store'; }
   function blank(){ return { version:1, customStores:[], lastStore:null, priceBook:{}, trolleys:{}, budgets:{}, products:{}, showOnlinePriceLinks:false }; }
@@ -216,8 +216,18 @@ const Core = (() => {
 
   // ---- state ----
   function load(storage){
-    try { const s = JSON.parse(storage.getItem(KEY)); if (s && s.version === 1) return Object.assign(blank(), s); } catch(e){}
-    return blank();
+    let st = blank();
+    try { const s = JSON.parse(storage.getItem(KEY)); if (s && s.version === 1) st = Object.assign(blank(), s); } catch(e){}
+    adoptBuiltins(st);
+    return st;
+  }
+  // A store the user once added as a custom store (e.g. "Target") that is now built in: drop the custom copy so it
+  // isn't listed twice. Its saved prices/trolley stay under the same id, which the built-in store uses.
+  function adoptBuiltins(state){
+    if (!Array.isArray(state.customStores)) return state;
+    const names = new Set(DEFAULT_STORES.map(s => s.name.toLowerCase()));
+    state.customStores = state.customStores.filter(s => !(s && DEFAULT_STORES.some(b => b.id === s.id) && names.has(String(s.name||'').toLowerCase())));
+    return state;
   }
   function save(storage, state){ storage.setItem(KEY, JSON.stringify(state)); }
   function stores(state){ return DEFAULT_STORES.concat(state.customStores); }
@@ -275,12 +285,13 @@ const Core = (() => {
   function importData(state, text, mode){
     const obj = JSON.parse(text); const d = obj && obj.data ? obj.data : obj;
     if (!d || typeof d !== 'object' || !d.priceBook) throw new Error('Not a Trolley Scanner backup file');
-    if (mode === 'replace') { const n = Object.assign(blank(), d); Object.keys(state).forEach(k => delete state[k]); Object.assign(state, n); return state; }
+    if (mode === 'replace') { const n = adoptBuiltins(Object.assign(blank(), d)); Object.keys(state).forEach(k => delete state[k]); Object.assign(state, n); return state; }
     (d.customStores||[]).forEach(s => { if (!storeById(state, s.id)) state.customStores.push(s); });
     for (const [sid, entries] of Object.entries(d.priceBook||{})) {
       const b = book(state, sid);
       for (const [k, v] of Object.entries(entries)) { if (!b[k] || (v.updated||'') >= (b[k].updated||'')) b[k] = v; }
     }
+    adoptBuiltins(state);
     Object.assign(state.products, d.products||{});
     for (const [sid, v] of Object.entries(d.budgets||{})) if (!state.budgets[sid]) state.budgets[sid] = v;
     return state;
@@ -609,7 +620,7 @@ const Core = (() => {
 
   return { parsePriceTag, mergePriceReads, tagSpecialInfo, KEY, DEFAULT_STORES, slug, blank, parsePrice, fmt, checksumOk, expandUPCE, normalize, isValidScan,
     load, save, stores, storeById, addStore, removeStore, book, trolley, getPrice, setPrice, deletePrice, noBarcodeKey,
-    addToTrolley, setQty, removeItem, clearTrolley, totals, budgetStatus, exportData, importData, today, onlinePriceLinks };
+    addToTrolley, setQty, removeItem, clearTrolley, totals, budgetStatus, exportData, importData, today, onlinePriceLinks, adoptBuiltins };
 })();
 
 /* ================= Product lookup ================= */
