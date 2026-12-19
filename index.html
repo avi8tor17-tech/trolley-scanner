@@ -154,7 +154,7 @@ small.note{display:block;color:var(--mut);margin-top:8px;font-size:13px}
 
 <script>
 "use strict";
-const APP_VERSION = '2026-12-19 special-tags';
+const APP_VERSION = '2026-12-19 dollar-fix';
 /* ================= Core logic (pure, testable) ================= */
 const Core = (() => {
   const KEY = 'trolleyScanner.v1';
@@ -301,6 +301,20 @@ const Core = (() => {
   const EA_AFTER_RE = /^\s*(?:ea|each)\b/i;
   function h(b){ return b ? Math.max(1, b.y1 - b.y0) : 1; }
   function unionBox(a, b){ return !a ? b : !b ? a : { x0: Math.min(a.x0,b.x0), y0: Math.min(a.y0,b.y0), x1: Math.max(a.x1,b.x1), y1: Math.max(a.y1,b.y1) }; }
+  function stripRaisedDollar(w){
+    const txt = String(w.text || '');
+    const m = txt.match(/^([5S8§])(\d.*)$/);
+    if (!m || !w.symbols || w.symbols.length < 3) return txt;
+    const sy = w.symbols.filter(s => s.bbox);
+    if (sy.length < 3 || !/^[5S8§]$/.test(sy[0].text)) return txt;
+    const rest = sy.slice(1).filter(s => /\d/.test(s.text));
+    if (rest.length < 2) return txt;
+    const hs = rest.map(s => h(s.bbox)).sort((a, b) => a - b), medH = hs[Math.floor(hs.length / 2)];
+    const base = rest.map(s => s.bbox.y1).sort((a, b) => a - b)[Math.floor(rest.length / 2)];
+    const f = sy[0];
+    if (h(f.bbox) <= medH * 0.8 && f.bbox.y1 <= base - medH * 0.22) return m[2];
+    return txt;
+  }
   function parsePriceTag(data){
     const lines = (data && data.lines) || [];
     const cands = [];
@@ -371,7 +385,9 @@ const Core = (() => {
     lines.forEach(line => {
       (line.words || []).forEach(w => {
         // common misreads: S4.50 / §4.50 for $4.50, letter O for zero
-        const raw = String(w.text||'').replace(/^[S§](?=\d)/, '$').replace(/(\d)[Oo]/g, '$10').replace(/[Oo](\d)/g, '0$1').replace(/[Ss](?=\d{2}\b)/g,'$');
+        // a smaller, raised "$" to the left of the digits is sometimes read as a leading 5 (or S/8): drop it
+        const rawIn = stripRaisedDollar(w);
+        const raw = String(rawIn).replace(/^[S§](?=\d)/, '$').replace(/(\d)[Oo]/g, '$10').replace(/[Oo](\d)/g, '0$1').replace(/[Ss](?=\d{2}\b)/g,'$');
         const hw = h(w.bbox), cf = w.conf != null ? w.conf : (w.confidence != null ? w.confidence : null);
         const mb = multi.get(w);
         if (mb) {
@@ -926,6 +942,21 @@ function inkPriceRegions(photo, bigScale){
   const k = bigScale / sc;
   return regions.map(b => ({ x0: b.x0 * k, y0: b.y0 * k, x1: b.x1 * k, y1: b.y1 * k }));
 }
+// A "$" printed smaller and raised to the upper-left of the digits (Bunnings-style tags) is often read as a "5".
+// Find such blobs: left of the big digits, clearly shorter than them, and sitting well above their baseline.
+function dollarSignBlobs(ink, bx, refH){
+  return ink.filter(b => {
+    const hh = b.y1 - b.y0;
+    return b.x1 <= bx.x0 + refH * 0.12 && hh >= refH * 0.3 && hh <= refH * 0.8 && b.y1 <= bx.y1 - refH * 0.22 && b.y0 <= bx.y0 + refH * 0.35;
+  });
+}
+function eraseBlobs(c, blobs){
+  if (!blobs.length) return c;
+  const o = document.createElement('canvas'); o.width = c.width; o.height = c.height;
+  const g = o.getContext('2d'); g.drawImage(c, 0, 0); g.fillStyle = '#fff';
+  blobs.forEach(b => g.fillRect(b.x0 - 2, b.y0 - 2, (b.x1 - b.x0) + 4, (b.y1 - b.y0) + 4));
+  return o;
+}
 async function refinePrice(w, photo, bigScale, boxes){
   const out = [];
   for (const box of boxes) {
@@ -943,25 +974,46 @@ async function refinePrice(w, photo, bigScale, boxes){
     const bx = { x0: Math.min(...big.map(b => b.x0)), y0: Math.min(...big.map(b => b.y0)), x1: Math.max(...big.map(b => b.x1)), y1: Math.max(...big.map(b => b.y1)) };
     const sup = ink.filter(b => { const hh = b.y1 - b.y0; return hh >= refH * 0.2 && hh < refH * 0.7 && b.x0 >= bx.x1 - refH * 0.15 && b.y0 <= bx.y0 + refH * 0.4; });
     const heightBig = maxH / s * bigScale;
+    // drop a small raised "$" on the left so it can't be read as a leading 5
+    const dollars = dollarSignBlobs(ink, bx, refH);
+    const cc0 = dollars.length ? eraseBlobs(c, dollars) : c;
     if (sup.length >= 1 && sup.length <= 2) {
       const sx = { x0: Math.min(...sup.map(b => b.x0)), y0: Math.min(...sup.map(b => b.y0)), x1: Math.max(...sup.map(b => b.x1)), y1: Math.max(...sup.map(b => b.y1)) };
-      const dd = await readDigitsBest(w, subCanvas(c, bx, 8), 1, 4);
-      const cc = (await readDigitsBest(w, subCanvas(c, sx, 8), 2, 2));
+      const dd = await readDigitsBest(w, subCanvas(cc0, bx, 8), 1, 4);
+      const cc = (await readDigitsBest(w, subCanvas(cc0, sx, 8), 2, 2));
       if (dd && cc.length === 2) { out.push({ candidates: [{ cents: Number(dd) * 100 + Number(cc), score: heightBig * 1.26, votes: 1, how: 'refine-split', bbox: box }] }); continue; }
       // the split read failed: try the whole crop in single-word / raw-line mode, which often reads "$2" + raised "40" as "$240"
       for (const psm of ['8', '13']) {
-        const wt = (await readDigits(w, padCanvas(c, 24), psm)).text.trim();
+        const wt = (await readDigits(w, padCanvas(cc0, 24), psm)).text.trim();
         const m = wt.match(/^\$?(\d{1,3})(\d{2})[^\d]*$/);
         if (m && /^\$?\d/.test(wt)) { out.push({ candidates: [{ cents: Number(m[1]) * 100 + Number(m[2]), score: heightBig * 1.1, votes: 1, how: 'refine-merged', bbox: box }] }); break; }
       }
       continue;
     }
-    const d = await readDigits(w, padCanvas(c, 24), '7');
     // a plain "$21.99": the reader often drops the small decimal point, so look for it in the ink
     const dot = ink.find(b => (b.y1 - b.y0) < refH * 0.3 && (b.x1 - b.x0) < refH * 0.35 && b.y1 >= bx.y1 - refH * 0.2 && b.x0 > bx.x0 && b.x1 < bx.x1);
+    // read the crop in a few modes. A stray mark beside the price (e.g. the tag's edge) can be read as an extra
+    // digit ("25.004"), so prefer a reading that is a clean price with exactly two decimals.
+    const texts = [], datas = [];
+    for (const psm of ['7', '8', '13', '6']) { const dd0 = await readDigits(w, padCanvas(cc0, 24), psm); datas.push(dd0); texts.push(dd0.text.trim()); }
+    // number of price digits actually drawn (big digit shapes, the "$" excluded, plus raised cents digits)
+    // a full-height "$" on the left reaches below the digits' baseline; don't count it as a digit
+    const bigSorted = big.slice().sort((a, b) => a.x0 - b.x0);
+    const others = bigSorted.slice(1);
+    const baseOthers = others.length ? others.map(b => b.y1).sort((a, b) => a - b)[Math.floor(others.length / 2)] : 0;
+    const leftIsDollar = others.length >= 2 && bigSorted[0].y1 > baseOthers + refH * 0.1;
+    const nGlyph = big.length - (leftIsDollar ? 1 : 0) - dollars.filter(b => big.includes(b)).length + ink.filter(b => { const hh = b.y1 - b.y0; return hh >= refH * 0.35 && hh < refH * 0.7 && b.x0 >= bx.x1 - refH * 0.15; }).length;
+    const fits = x => x.replace(/[^\d]/g, '').length === nGlyph;
+    const clean = texts.map(x => x.replace(/\s+/g, '')).find(x => /^\$?\d{1,4}[.,]\d{2}$/.test(x) && fits(x));
+    if (clean) {
+      const m = clean.match(/(\d{1,4})[.,](\d{2})$/);
+      out.push({ candidates: [{ cents: Number(m[1]) * 100 + Number(m[2]), score: heightBig * 1.26, votes: 1, how: 'refine-decimal', bbox: box }] });
+      continue;
+    }
+    const d = { text: texts.map(x => x.replace(/\s+/g, '')).find(x => fits(x)) || '' };
     const dd = d.text.replace(/[^\d]/g, '');
-    if (dot && dd.length >= 3 && dd.length <= 6) { out.push({ candidates: [{ cents: Number(dd), score: heightBig * 1.26, votes: 1, how: 'refine-dot' }] }); continue; }
-    out.push(Core.parsePriceTag(ocrToLines(d, bigScale / s)));
+    if (dot && dd.length >= 3 && dd.length <= 6 && fits(dd) && !/[.,]\d{3}/.test(d.text.replace(/\s+/g, ''))) { out.push({ candidates: [{ cents: Number(dd), score: heightBig * 1.26, votes: 1, how: 'refine-dot', bbox: box }] }); continue; }
+    out.push(Core.parsePriceTag(ocrToLines(datas[0], bigScale / s)));
   }
   await w.setParameters({ tessedit_char_whitelist: '' });
   return out;
